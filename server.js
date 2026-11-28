@@ -1121,7 +1121,7 @@ app.post('/api/pos/notify-customer', async (req, res) => {
 
     if (ev === 'order_confirmation' || ev === 'created' || ev === 'new') {
       templateName = 'order_confirmation';
-      placeholders = [String(orderId || ''), String(orderDetails || 'Order received').slice(0, 950)];
+      placeholders = [String(orderId || ''), 'OVRLOAD'];
     } else if (ev === 'preparing') {
       templateName = 'order_preparing';
       placeholders = [`$${Number(totalAmount || 0).toFixed(2)}`];
@@ -1592,6 +1592,10 @@ async function sendWhatsAppTemplate({ to, templateName, placeholders, language =
   }
 }
 
+// In-memory idempotency guard to ensure each orderId only dispatches customer confirmation once
+const dispatchedOrderConfirmations = new Map();
+const ORDER_CONFIRMATION_DEDUP_TTL_MS = 10 * 60 * 1000;
+
 // Helper function to send automated WhatsApp notifications via Infobip API
 async function sendInfobipOrderNotifications({
   orderId,
@@ -1608,6 +1612,20 @@ async function sendInfobipOrderNotifications({
   lat = null,
   lng = null
 }) {
+  const dedupKey = String(orderId || "");
+  const now = Date.now();
+  for (const [k, ts] of dispatchedOrderConfirmations.entries()) {
+    if (now - ts > ORDER_CONFIRMATION_DEDUP_TTL_MS) {
+      dispatchedOrderConfirmations.delete(k);
+    }
+  }
+  if (dedupKey && dispatchedOrderConfirmations.has(dedupKey)) {
+    console.warn(`[infobip_dispatch] Duplicate dispatch suppressed for Order #${orderId}`);
+    return;
+  }
+  if (dedupKey) {
+    dispatchedOrderConfirmations.set(dedupKey, now);
+  }
   console.log(`[infobip_dispatch] START for Order #${orderId}`);
   const apiKey = process.env.INFOBIP_API_KEY || "d42824b2b707759420c14250c320ec7b-449822b8-55e1-4d67-906f-8a19af1d302e";
   const baseUrl = (process.env.INFOBIP_BASE_URL || "https://y4r1q1.api.infobip.com").replace(/\/$/, "");
@@ -1672,43 +1690,45 @@ async function sendInfobipOrderNotifications({
 
   const clientConfirmationText = `${baseOrderInfo}\r\n\r\nYour order #${orderId} has been received at OVRLOAD and is awaiting confirmation!\r\nThank you for ordering from OVRLOAD`;
 
-  // 1. Send Customer Order Confirmation via approved Meta Template
-  // Template: order_confirmation
-  // Message: Your order #{{1}} has been received at {{2}}. and is awaiting confirmation!
-  //          Thank you for ordering from OVRLOAD
+  // 1. Send single clean formatted Order Confirmation to Customer
   const clientTarget = normalizePhone(customerPhone);
-  if (clientTarget) {
-    console.log(`[infobip_dispatch] Sending order_confirmation template to customer ${clientTarget} for order #${orderId}`);
+  if (clientTarget && clientTarget !== sender) {
+    let textSent = false;
     try {
-      const templateResult = await sendWhatsAppTemplate({
-        to: clientTarget,
-        templateName: "order_confirmation",
-        placeholders: [String(orderId), baseOrderInfo.slice(0, 950)],
-        sender
+      const textRes = await fetch(`${baseUrl}/whatsapp/1/message/text`, {
+        method: "POST",
+        headers: {
+          "Authorization": `App ${apiKey}`,
+          "Content-Type": "application/json",
+          "Accept": "application/json"
+        },
+        body: JSON.stringify({
+          from: sender,
+          to: clientTarget,
+          content: { text: clientConfirmationText }
+        })
       });
-      console.log(`[infobip_dispatch] Sent order_confirmation template to customer ${clientTarget} for order #${orderId}:`, JSON.stringify(templateResult));
-    } catch (tplErr) {
-      console.error(`[infobip_dispatch] Error sending order_confirmation template to ${clientTarget}:`, tplErr);
+      const textData = await textRes.json().catch(() => ({}));
+      const groupName = textData?.status?.groupName || textData?.messages?.[0]?.status?.groupName;
+      textSent = textRes.ok && groupName !== "REJECTED";
+      console.log(`[infobip_dispatch] Customer order confirmation text to ${clientTarget} for order #${orderId}: status=${textRes.status}`, JSON.stringify(textData));
+    } catch (textErr) {
+      console.warn(`[infobip_dispatch] Full text receipt error for customer ${clientTarget}:`, textErr.message);
     }
 
-    // Also attempt sending the full detailed receipt to customer (delivers if customer has an active 24h WhatsApp session)
-    if (clientTarget !== sender) {
+    // Fallback ONLY if the free-form text send failed synchronously
+    if (!textSent) {
+      console.log(`[infobip_dispatch] Free-form text failed; sending fallback order_confirmation template to customer ${clientTarget} for order #${orderId}`);
       try {
-        await fetch(`${baseUrl}/whatsapp/1/message/text`, {
-          method: "POST",
-          headers: {
-            "Authorization": `App ${apiKey}`,
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-          },
-          body: JSON.stringify({
-            from: sender,
-            to: clientTarget,
-            content: { text: clientConfirmationText }
-          })
+        const templateResult = await sendWhatsAppTemplate({
+          to: clientTarget,
+          templateName: "order_confirmation",
+          placeholders: [String(orderId), "OVRLOAD"],
+          sender
         });
-      } catch (textErr) {
-        console.warn(`[infobip_dispatch] Full text receipt error for customer ${clientTarget}:`, textErr.message);
+        console.log(`[infobip_dispatch] Sent fallback order_confirmation template to customer ${clientTarget} for order #${orderId}:`, JSON.stringify(templateResult));
+      } catch (tplErr) {
+        console.error(`[infobip_dispatch] Error sending fallback order_confirmation template to ${clientTarget}:`, tplErr);
       }
     }
   }

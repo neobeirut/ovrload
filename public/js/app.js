@@ -1098,8 +1098,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  let isSubmittingOrder = false;
+
   if (btnPromptProceedWa && locationPromptOverlay) {
     btnPromptProceedWa.addEventListener('click', () => {
+      if (isSubmittingOrder) return;
       locationPromptOverlay.style.display = 'none';
       executeOrderSubmission(true);
     });
@@ -1116,16 +1119,34 @@ document.addEventListener('DOMContentLoaded', () => {
   // Handle Form Submit / Checkout
   checkoutForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSubmittingOrder) return;
+    isSubmittingOrder = true;
+
+    const submitBtn = document.getElementById('btn-whatsapp-order');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.innerText = 'Checking...';
+    }
+
+    const resetSubmitGuard = () => {
+      isSubmittingOrder = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerText = 'Place the Order';
+      }
+    };
 
     // Always re-check live branch status before blocking/submitting
     await fetchBranchStatus();
 
     if (!isBranchOpen) {
+      resetSubmitGuard();
       alert(`⚠️ ${branchClosureMessage}\n\nWe cannot process new orders at this time. Thank you for your understanding!`);
       return;
     }
     
     if (cart.length === 0) {
+      resetSubmitGuard();
       alert('Your cart is empty.');
       return;
     }
@@ -1133,6 +1154,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (orderTimeType.value === 'scheduled' && orderTime.value) {
       const minTime = getMinDeliveryTime();
       if (orderTime.value < minTime) {
+        resetSubmitGuard();
         alert(`Please select a delivery time that is at least 45 minutes from now (after ${minTime}).`);
         return;
       }
@@ -1143,6 +1165,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (orderType === 'delivery' && !hasPinnedLocation) {
       if (locationPromptOverlay) {
+        resetSubmitGuard();
         locationPromptOverlay.style.display = 'flex';
         return;
       }
@@ -1153,6 +1176,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Execute Order Submission Logic
   async function executeOrderSubmission(sendLocationOnWhatsApp = false) {
+    isSubmittingOrder = true;
     saveUserInfo();
 
     const name = orderName.value.trim();
@@ -1251,6 +1275,7 @@ document.addEventListener('DOMContentLoaded', () => {
       console.error('Order save failed:', err);
       alert('Could not complete order. Please check your internet connection and try again.');
     } finally {
+      isSubmittingOrder = false;
       if (submitBtn) {
         submitBtn.disabled = false;
         submitBtn.innerText = 'Place the Order';
