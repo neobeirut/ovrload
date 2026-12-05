@@ -503,7 +503,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
           const textSpan = document.createElement('span');
           if (opt.customization_type === 'remove') {
-            textSpan.textContent = `No ${opt.name}`;
+            textSpan.textContent = ('Remove ' + String(opt.name || '').trim().replace(/^remove\s+/i, '').replace(/\b\w/g, ch => ch.toUpperCase()));
           } else {
             textSpan.textContent = opt.name;
           }
@@ -687,7 +687,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (item.customizations && item.customizations.length > 0) {
           const names = item.customizations.map(c => {
             if (c.type === 'remove') {
-              return `No ${c.name}`;
+              return ('Remove ' + String(c.name || '').trim().replace(/^remove\s+/i, '').replace(/\b\w/g, ch => ch.toUpperCase()));
             }
             return c.name;
           });
@@ -994,7 +994,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (item.customizations && item.customizations.length > 0) {
         const names = item.customizations.map(c => {
           if (c.type === 'remove') {
-            return `No ${c.name}`;
+            return ('Remove ' + String(c.name || '').trim().replace(/^remove\s+/i, '').replace(/\b\w/g, ch => ch.toUpperCase()));
           }
           if (c.price > 0) {
             return `${c.name} (+$${c.price})`;

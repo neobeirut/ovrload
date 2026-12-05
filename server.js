@@ -1636,7 +1636,7 @@ async function sendInfobipOrderNotifications({
   (items || []).forEach((item) => {
     itemsText += `* ${item.qty || 1}x ${item.name || "Item"}\r\n`;
     if (item.customizations && item.customizations.length > 0) {
-      const custs = item.customizations.map(c => typeof c === 'string' ? c : (c.type === 'remove' ? `No ${c.name}` : (c.name || c.ingredient))).join(', ');
+      const custs = item.customizations.map(c => typeof c === 'string' ? c : (c.type === 'remove' ? ('Remove ' + String(c.name || '').trim().replace(/^remove\s+/i, '').replace(/\b\w/g, ch => ch.toUpperCase())) : (c.name || c.ingredient))).join(', ');
       itemsText += `  + ${custs}\r\n`;
     }
   });
@@ -1929,7 +1929,7 @@ app.post('/api/orders/save', async (req, res) => {
 
       const rawCusts = Array.isArray(item.customizations) ? item.customizations : [];
       const customizationsText = rawCusts.length > 0
-        ? rawCusts.map(c => typeof c === 'string' ? c : (c.type === 'remove' ? `No ${c.name}` : (c.name || c.ingredient || ''))).filter(Boolean).join(', ')
+        ? rawCusts.map(c => typeof c === 'string' ? c : (c.type === 'remove' ? ('Remove ' + String(c.name || '').trim().replace(/^remove\s+/i, '').replace(/\b\w/g, ch => ch.toUpperCase())) : (c.name || c.ingredient || ''))).filter(Boolean).join(', ')
         : null;
       const lineItemId = crypto.randomUUID ? crypto.randomUUID() : `line-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
