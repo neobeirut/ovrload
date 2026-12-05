@@ -473,7 +473,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const optionsDiv = document.createElement('div');
         optionsDiv.className = 'customization-options';
 
-        const isMultiSelect = options[0].is_multi_select || groupName === 'Remove Ingredients';
+        // "Remove" groups are always optional multi-select checkboxes with no default selection
+        const isRemoveGroup = options.every(o => o.customization_type === 'remove') || /remove/i.test(groupName);
+        const isMultiSelect = isRemoveGroup || options[0].is_multi_select;
         const inputType = isMultiSelect ? 'checkbox' : 'radio';
         const radioGroupName = `custom-group-${groupName.replace(/\s+/g, '-').toLowerCase()}`;
 
