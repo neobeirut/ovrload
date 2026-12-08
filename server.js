@@ -32,11 +32,15 @@ const PORT = process.env.PORT || 3000;
 app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
 app.get('/api/health', (req, res) => res.status(200).json({ status: 'ok' }));
 
-const SUPABASE_DB_URL = process.env.DATABASE_URL || "postgresql://postgres.nigtjaiwnmjdnmjtdlof:FsDdHJhoYDv1GsxW@aws-1-ap-south-1.pooler.supabase.com:6543/postgres";
+// Unified FLOW Production DB Pool — single authoritative database for all OVRLOAD reads and writes
+const FLOW_DATABASE_URL = process.env.FLOW_DATABASE_URL || "postgresql://postgres.ilrlychrraagugntqdfr:7fs0%26cUGaX4j04kc3AzR@aws-0-ap-southeast-2.pooler.supabase.com:6543/postgres";
+const FLOW_RESTAURANT_ID = process.env.FLOW_RESTAURANT_ID || "79256f11-a9f8-4fec-901d-69baf929762d";
+const FLOW_BRANCH_ID = process.env.FLOW_BRANCH_ID || "9c214659-9cc7-4f33-b115-cbbb8a823a94";
+const FLOW_OVRLOAD_BRANCH_ID = process.env.FLOW_OVRLOAD_BRANCH_ID || "b6657434-9c49-43f6-8d8d-aeec69a261db";
+const FLOW_OVRLOAD_CONCEPT_ID = process.env.FLOW_OVRLOAD_CONCEPT_ID || "00000000-0000-0000-0000-000000000002";
 
-// Setup connection pool - always force Ovrload Supabase database URL
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || SUPABASE_DB_URL,
+const flowPool = new Pool({
+  connectionString: FLOW_DATABASE_URL,
   ssl: {
     rejectUnauthorized: false
   },
@@ -45,29 +49,12 @@ const pool = new Pool({
   connectionTimeoutMillis: 10000
 });
 
-pool.on('error', (err) => {
-  console.error('Unexpected idle pool client error:', err.message);
-});
-
-// Unified FLOW Production DB Pool (for routing online WhatsApp orders directly into FLOW POS)
-const FLOW_DATABASE_URL = process.env.FLOW_DATABASE_URL || "postgresql://postgres.ilrlychrraagugntqdfr:7fs0%26cUGaX4j04kc3AzR@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres";
-const FLOW_RESTAURANT_ID = process.env.FLOW_RESTAURANT_ID || "79256f11-a9f8-4fec-901d-69baf929762d";
-const FLOW_BRANCH_ID = process.env.FLOW_BRANCH_ID || "9c214659-9cc7-4f33-b115-cbbb8a823a94";
-const FLOW_OVRLOAD_CONCEPT_ID = process.env.FLOW_OVRLOAD_CONCEPT_ID || "00000000-0000-0000-0000-000000000002";
-
-const flowPool = new Pool({
-  connectionString: FLOW_DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: false
-  },
-  max: 5,
-  idleTimeoutMillis: 20000,
-  connectionTimeoutMillis: 10000
-});
-
 flowPool.on('error', (err) => {
   console.error('Unexpected idle flowPool client error:', err.message);
 });
+
+// Alias pool -> flowPool so all endpoints read/write exclusively from FLOW DB
+const pool = flowPool;
 
 // Universal Phone Number Normalizer (handles Arabic numerals, 0-prefixes, +961 0..., international)
 function normalizePhone(input) {
@@ -258,42 +245,49 @@ function requireAuth(req, res, next) {
 
 // API Routes
 
-// GET /api/products
+// GET /api/products — reads OVRLOAD menu directly from FLOW DB (product_concept_configurations + products + categories)
 app.get('/api/products', async (req, res) => {
   try {
-    if (!process.env.DATABASE_URL) {
-      return res.status(500).json({ error: 'DATABASE_URL environment variable is not defined.' });
-    }
-    const result = await pool.query(
-      `SELECT 
-        p.id, 
-        p.name, 
-        p.description, 
-        c.name as category, 
-        p.price::float as unit_price_usd, 
-        p.image_url, 
-        p.sort_order, 
-        p.status,
+    const result = await flowPool.query(
+      `SELECT
+        p.id,
+        COALESCE(NULLIF(pcc.display_name, ''), p.name) as name,
+        COALESCE(NULLIF(pcc.description, ''), p.description) as description,
+        COALESCE(c.name, 'Uncategorized') as category,
+        COALESCE(pcc.selling_price, p.price, p.unit_price_usd, 0)::float as unit_price_usd,
+        COALESCE(NULLIF(pcc.main_image_url, ''), p.image_url) as image_url,
+        COALESCE(pcc.display_order, p.display_order, 0) as sort_order,
+        CASE WHEN pcc.is_available = false THEN 'Out of Stock' ELSE COALESCE(p.status, 'Available') END as status,
         p.created_at,
         COALESCE(
           (SELECT json_agg(json_build_object(
             'id', pc.id,
             'name', pc.ingredient,
             'customization_type', pc.customization_type,
-            'price', pc.price::float,
-            'option_group_name', ci.option_group_name,
-            'is_required', ci.is_required,
-            'is_multi_select', ci.is_multi_select
-          ))
-           FROM product_customizations pc
-           LEFT JOIN customization_items ci ON pc.customization_item_id = ci.id
+            'price', COALESCE(pc.price, 0)::float,
+            'option_group_name', COALESCE(pc.option_group_name, ci.option_group_name),
+            'is_required', COALESCE(pc.is_required, ci.is_required, false),
+            'is_multi_select', COALESCE(pc.is_multi_select, ci.is_multi_select, false)
+          ) ORDER BY pc.id ASC)
+           FROM public.product_customizations pc
+           LEFT JOIN public.customization_items ci ON pc.customization_item_id = ci.id
            WHERE pc.product_id = p.id AND pc.is_active = true
           ), '[]'::json
         ) as customizations
-       FROM products p
-       LEFT JOIN categories c ON p.category_id = c.id
-       WHERE p.status IS NULL OR p.status != 'Hide from Menu'
-       ORDER BY COALESCE(c.display_order, 9999) ASC, c.name ASC, p.sort_order ASC, p.name ASC`
+       FROM public.product_concept_configurations pcc
+       JOIN public.products p ON p.id::text = pcc.product_id::text
+       LEFT JOIN public.categories c ON c.id::text = COALESCE(NULLIF(pcc.menu_category_id::text, ''), p.category_id::text)
+       WHERE pcc.concept_id = $1
+         AND pcc.is_active = true
+         AND p.is_active = true
+         AND (p.status IS NULL OR p.status != 'Hide from Menu')
+       ORDER BY
+         CASE WHEN c.concept_id = $1 THEN 0 ELSE 1 END ASC,
+         COALESCE(c.display_order, 9999) ASC,
+         c.name ASC,
+         COALESCE(pcc.display_order, p.display_order, 0) ASC,
+         COALESCE(NULLIF(pcc.display_name, ''), p.name) ASC`,
+      [FLOW_OVRLOAD_CONCEPT_ID]
     );
     res.json(result.rows);
   } catch (error) {
@@ -302,52 +296,73 @@ app.get('/api/products', async (req, res) => {
   }
 });
 
-// GET /api/pos/products
+// GET /api/pos/products — reads OVRLOAD catalog & settings from FLOW DB
 app.get('/api/pos/products', async (req, res) => {
   try {
-    const categoriesResult = await pool.query(
-      `SELECT id, name, image_url, display_order, is_active 
-       FROM categories 
-       WHERE is_active = true 
-       ORDER BY display_order ASC, name ASC`
+    const categoriesResult = await flowPool.query(
+      `SELECT DISTINCT c.id, c.name, c.image_url, c.display_order, c.is_active,
+              CASE WHEN c.concept_id = $1 THEN 0 ELSE 1 END as concept_rank
+       FROM public.categories c
+       WHERE c.is_active = true
+         AND (
+           c.concept_id = $1
+           OR c.id::text IN (
+             SELECT COALESCE(NULLIF(pcc.menu_category_id::text, ''), p.category_id::text)
+             FROM public.product_concept_configurations pcc
+             JOIN public.products p ON p.id::text = pcc.product_id::text
+             WHERE pcc.concept_id = $1 AND pcc.is_active = true AND p.is_active = true
+           )
+         )
+       ORDER BY concept_rank ASC, c.display_order ASC, c.name ASC`,
+      [FLOW_OVRLOAD_CONCEPT_ID]
     );
 
-    const productsResult = await pool.query(
-      `SELECT 
-        p.id, 
-        p.name, 
-        p.description, 
-        p.price::float as unit_price_usd, 
-        p.image_url, 
-        p.category_id,
-        c.name as category_name,
-        p.sort_order, 
-        p.status,
+    const productsResult = await flowPool.query(
+      `SELECT
+        p.id,
+        COALESCE(NULLIF(pcc.display_name, ''), p.name) as name,
+        COALESCE(NULLIF(pcc.description, ''), p.description) as description,
+        COALESCE(pcc.selling_price, p.price, p.unit_price_usd, 0)::float as unit_price_usd,
+        COALESCE(NULLIF(pcc.main_image_url, ''), p.image_url) as image_url,
+        COALESCE(c.id, p.category_id) as category_id,
+        COALESCE(c.name, 'Uncategorized') as category_name,
+        COALESCE(pcc.display_order, p.display_order, 0) as sort_order,
+        CASE WHEN pcc.is_available = false THEN 'Out of Stock' ELSE COALESCE(p.status, 'Available') END as status,
         COALESCE(
           (SELECT json_agg(json_build_object(
             'id', pc.id,
             'ingredient', pc.ingredient,
             'name', pc.ingredient,
             'customization_type', pc.customization_type,
-            'price', pc.price::float,
-            'option_group_name', ci.option_group_name,
-            'is_required', ci.is_required,
-            'is_multi_select', ci.is_multi_select
-          ))
-           FROM product_customizations pc
-           LEFT JOIN customization_items ci ON pc.customization_item_id = ci.id
+            'price', COALESCE(pc.price, 0)::float,
+            'option_group_name', COALESCE(pc.option_group_name, ci.option_group_name),
+            'is_required', COALESCE(pc.is_required, ci.is_required, false),
+            'is_multi_select', COALESCE(pc.is_multi_select, ci.is_multi_select, false)
+          ) ORDER BY pc.id ASC)
+           FROM public.product_customizations pc
+           LEFT JOIN public.customization_items ci ON pc.customization_item_id = ci.id
            WHERE pc.product_id = p.id AND pc.is_active = true
           ), '[]'::json
         ) as customizations
-       FROM products p
-       LEFT JOIN categories c ON p.category_id = c.id
-       WHERE p.status IS NULL OR p.status != 'Hide from Menu'
-       ORDER BY COALESCE(c.display_order, 9999) ASC, c.name ASC, p.sort_order ASC, p.name ASC`
+       FROM public.product_concept_configurations pcc
+       JOIN public.products p ON p.id::text = pcc.product_id::text
+       LEFT JOIN public.categories c ON c.id::text = COALESCE(NULLIF(pcc.menu_category_id::text, ''), p.category_id::text)
+       WHERE pcc.concept_id = $1
+         AND pcc.is_active = true
+         AND p.is_active = true
+         AND (p.status IS NULL OR p.status != 'Hide from Menu')
+       ORDER BY
+         CASE WHEN c.concept_id = $1 THEN 0 ELSE 1 END ASC,
+         COALESCE(c.display_order, 9999) ASC,
+         c.name ASC,
+         COALESCE(pcc.display_order, p.display_order, 0) ASC,
+         COALESCE(NULLIF(pcc.display_name, ''), p.name) ASC`,
+      [FLOW_OVRLOAD_CONCEPT_ID]
     );
 
     let settingsObj = {};
     try {
-      const settingsResult = await pool.query('SELECT setting_key, setting_value FROM app_settings');
+      const settingsResult = await flowPool.query('SELECT setting_key, setting_value FROM public.app_settings');
       (settingsResult.rows || []).forEach(row => {
         settingsObj[row.setting_key] = row.setting_value;
       });
@@ -371,15 +386,15 @@ app.get('/api/pos/products', async (req, res) => {
   }
 });
 
-// GET /api/pos/orders
+// GET /api/pos/orders — reads OVRLOAD orders from FLOW DB (pos_orders)
 app.get('/api/pos/orders', async (req, res) => {
   try {
     const type = req.query.type || 'all';
     const restaurantId = req.query.restaurant_id || req.headers['x-restaurant-id'] || null;
-    const branchId = req.query.branch_id ? parseInt(req.query.branch_id, 10) : null;
+    const branchId = req.query.branch_id || null;
 
-    const whereConditions = [];
-    const params = [];
+    const whereConditions = ['o.concept_id = $1'];
+    const params = [FLOW_OVRLOAD_CONCEPT_ID];
 
     if (type === 'pending') {
       whereConditions.push("o.status = 'pending'");
@@ -389,18 +404,18 @@ app.get('/api/pos/orders', async (req, res) => {
 
     if (restaurantId) {
       params.push(restaurantId);
-      whereConditions.push(`o.restaurant_id = $${params.length}`);
+      whereConditions.push(`o.restaurant_id::text = $${params.length}`);
     }
 
-    if (branchId && !isNaN(branchId)) {
-      params.push(branchId);
-      whereConditions.push(`o.branch_id = $${params.length}`);
+    if (branchId) {
+      params.push(String(branchId));
+      whereConditions.push(`o.branch_id::text = $${params.length}`);
     }
 
-    const whereClause = whereConditions.length > 0 ? ` WHERE ${whereConditions.join(' AND ')}` : '';
+    const whereClause = ` WHERE ${whereConditions.join(' AND ')}`;
 
     const query = `
-      SELECT 
+      SELECT
         o.id,
         o.branch_id,
         o.restaurant_id,
@@ -416,7 +431,7 @@ app.get('/api/pos/orders', async (req, res) => {
         o.total_amount::float,
         o.status,
         o.special_instructions,
-        o.void_reason,
+        o.cancellation_reason as void_reason,
         o.created_at,
         COALESCE(
           (SELECT json_agg(json_build_object(
@@ -429,18 +444,18 @@ app.get('/api/pos/orders', async (req, res) => {
             'comment', oi.comment,
             'product_name', COALESCE(oi.product_name, p.name, 'Item')
           ))
-           FROM order_items oi
-           LEFT JOIN products p ON oi.product_id::text = p.id::text
+           FROM public.pos_order_items oi
+           LEFT JOIN public.products p ON oi.product_id::text = p.id::text
            WHERE oi.order_id = o.id
           ), '[]'::json
         ) as items
-      FROM orders o
+      FROM public.pos_orders o
       ${whereClause}
       ORDER BY o.created_at DESC
       LIMIT 50
     `;
 
-    const result = await pool.query(query, params);
+    const result = await flowPool.query(query, params);
     res.json({ orders: result.rows || [] });
   } catch (error) {
     console.error('Error fetching POS orders:', error);
@@ -448,13 +463,13 @@ app.get('/api/pos/orders', async (req, res) => {
   }
 });
 
-// POST /api/pos/orders
+// POST /api/pos/orders — writes OVRLOAD POS orders to FLOW DB (pos_orders)
 app.post('/api/pos/orders', async (req, res) => {
-  const client = await pool.connect();
+  const client = await flowPool.connect();
   try {
     const {
-      branchId = 1,
-      restaurantId = null,
+      branchId = FLOW_BRANCH_ID,
+      restaurantId = FLOW_RESTAURANT_ID,
       orderType = "pickup",
       orderSource = "POS",
       paymentMethod = "Cash",
@@ -470,7 +485,9 @@ app.post('/api/pos/orders', async (req, res) => {
       total = 0
     } = req.body;
 
-    const activeRestId = restaurantId || req.headers['x-restaurant-id'] || null;
+    const activeRestId = restaurantId || req.headers['x-restaurant-id'] || FLOW_RESTAURANT_ID;
+    const activeBranchId = String(branchId || FLOW_BRANCH_ID);
+    const itemsCount = items.reduce((sum, it) => sum + parseInt(it.quantity || it.qty || 1, 10), 0);
 
     if (!items || items.length === 0) {
       return res.status(400).json({ error: "Cannot create an empty order" });
@@ -478,16 +495,22 @@ app.post('/api/pos/orders', async (req, res) => {
 
     await client.query('BEGIN');
     const orderResult = await client.query(
-      `INSERT INTO orders (
-        branch_id, restaurant_id, order_type, order_source, payment_method,
+      `INSERT INTO public.pos_orders (
+        branch_id, restaurant_id, concept_id, order_type, order_source, sales_channel, payment_method,
         customer_name, customer_phone, delivery_address, special_instructions,
-        status, subtotal_amount, delivery_fee, discount_amount, total_amount, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+        status, subtotal_amount, delivery_fee, discount_amount, total_amount,
+        items_count, version, inventory_status, data_provenance, source_system, created_at, updated_at
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7,
+        $8, $9, $10, $11,
+        $12, $13, $14, $15, $16,
+        $17, 1, 'PENDING', 'GENUINE_OPERATIONAL', 'OVRLOAD_WEB', NOW(), NOW()
+      )
       RETURNING id, created_at`,
       [
-        branchId, activeRestId, orderType, orderSource, paymentMethod,
+        activeBranchId, activeRestId, FLOW_OVRLOAD_CONCEPT_ID, orderType, orderSource, orderSource, paymentMethod,
         customerName || 'Walk-in', customerPhone || '', deliveryAddress || '', specialInstructions || '',
-        status, subtotal, deliveryFee, discountAmount, total
+        status, subtotal, deliveryFee, discountAmount, total, itemsCount
       ]
     );
 
@@ -505,9 +528,9 @@ app.post('/api/pos/orders', async (req, res) => {
       const prodName = item.name || item.product_name || null;
 
       await client.query(
-        `INSERT INTO order_items (order_id, product_id, product_name, quantity, unit_price, total_price, customizations, comment)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [orderId, String(item.product_id || item.id || ''), prodName, qty, unitPrice, totalPrice, custText, commentText]
+        `INSERT INTO public.pos_order_items (order_id, product_id, product_name, quantity, unit_price, total_price, customizations, comment, concept_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [orderId, String(item.product_id || item.id || ''), prodName, qty, unitPrice, totalPrice, custText, commentText, FLOW_OVRLOAD_CONCEPT_ID]
       );
     }
 
@@ -625,32 +648,33 @@ app.delete('/api/products/:id', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/reports/category-summary — Category totals (items & amount per category)
+// GET /api/reports/category-summary — Category totals (items & amount per category) from FLOW DB
 app.get('/api/reports/category-summary', async (req, res) => {
   try {
-    const invRes = await pool.query(`
-      SELECT 
-        COALESCE(c.name, 'Uncategorized') as category, 
-        COUNT(p.id)::int as total_products, 
-        COALESCE(SUM(p.price::numeric), 0)::float as total_inventory_amount
-      FROM products p
-      LEFT JOIN categories c ON p.category_id = c.id
-      WHERE p.status = 'Available'
+    const invRes = await flowPool.query(`
+      SELECT
+        COALESCE(c.name, 'Uncategorized') as category,
+        COUNT(p.id)::int as total_products,
+        COALESCE(SUM(COALESCE(pcc.selling_price, p.price)::numeric), 0)::float as total_inventory_amount
+      FROM public.product_concept_configurations pcc
+      JOIN public.products p ON p.id::text = pcc.product_id::text
+      LEFT JOIN public.categories c ON c.id::text = COALESCE(NULLIF(pcc.menu_category_id::text, ''), p.category_id::text)
+      WHERE pcc.concept_id = $1 AND pcc.is_active = true AND p.is_active = true AND COALESCE(p.status, 'Available') = 'Available'
       GROUP BY COALESCE(c.name, 'Uncategorized')
-    `);
+    `, [FLOW_OVRLOAD_CONCEPT_ID]);
 
-    const salesRes = await pool.query(`
-      SELECT 
-        COALESCE(c.name, 'Uncategorized') as category, 
-        COALESCE(SUM(oi.quantity), 0)::int as total_items_sold, 
+    const salesRes = await flowPool.query(`
+      SELECT
+        COALESCE(c.name, 'Uncategorized') as category,
+        COALESCE(SUM(oi.quantity), 0)::int as total_items_sold,
         COALESCE(SUM(oi.total_price::numeric), 0)::float as total_sales_amount
-      FROM order_items oi
-      JOIN products p ON oi.product_id::text = p.id::text
-      LEFT JOIN categories c ON p.category_id = c.id
-      JOIN orders o ON oi.order_id = o.id
-      WHERE o.status != 'cancelled'
+      FROM public.pos_order_items oi
+      JOIN public.pos_orders o ON oi.order_id = o.id
+      LEFT JOIN public.products p ON oi.product_id::text = p.id::text
+      LEFT JOIN public.categories c ON p.category_id = c.id
+      WHERE o.concept_id = $1 AND COALESCE(o.status, '') != 'cancelled' AND COALESCE(o.is_canceled, false) = false
       GROUP BY COALESCE(c.name, 'Uncategorized')
-    `);
+    `, [FLOW_OVRLOAD_CONCEPT_ID]);
 
     const categoryMap = {};
 
@@ -695,13 +719,27 @@ app.get('/api/reports/category-summary', async (req, res) => {
   }
 });
 
-// GET /api/categories
+// GET /api/categories — reads OVRLOAD categories from FLOW DB
 app.get('/api/categories', async (req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT name, display_order as sort_order FROM categories WHERE is_active = true ORDER BY display_order ASC, name ASC'
+    const result = await flowPool.query(
+      `SELECT DISTINCT c.name, c.display_order as sort_order,
+              CASE WHEN c.concept_id = $1 THEN 0 ELSE 1 END as concept_rank
+       FROM public.categories c
+       WHERE c.is_active = true
+         AND (
+           c.concept_id = $1
+           OR c.id::text IN (
+             SELECT COALESCE(NULLIF(pcc.menu_category_id::text, ''), p.category_id::text)
+             FROM public.product_concept_configurations pcc
+             JOIN public.products p ON p.id::text = pcc.product_id::text
+             WHERE pcc.concept_id = $1 AND pcc.is_active = true AND p.is_active = true
+           )
+         )
+       ORDER BY concept_rank ASC, c.display_order ASC, c.name ASC`,
+      [FLOW_OVRLOAD_CONCEPT_ID]
     );
-    res.json(result.rows);
+    res.json(result.rows.map(r => ({ name: r.name, sort_order: r.sort_order })));
   } catch (error) {
     console.error('Error fetching categories:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -766,15 +804,16 @@ app.get('/api/auth', (req, res) => {
   res.status(401).json({ authenticated: false });
 });
 
-// GET /api/branches
+// GET /api/branches — reads OVRLOAD Cloud Kitchen branch from FLOW DB
 app.get('/api/branches', async (req, res) => {
   try {
-    const result = await pool.query(
-      `SELECT id, name, phone, location, delivery_start_time, delivery_end_time, orders_active,
+    const result = await flowPool.query(
+      `SELECT id, name, phone, location, latitude, longitude, delivery_start_time, delivery_end_time, orders_active,
               COALESCE(operational_status, 'open') as operational_status, closure_reason, weekday_schedule
-       FROM branches 
-       WHERE is_active = true AND COALESCE(operational_status, 'open') != 'closed' AND COALESCE(orders_active, true) = true 
-       ORDER BY name ASC`
+       FROM public.branches
+       WHERE id = $1 AND is_active = true AND COALESCE(operational_status, 'open') != 'closed' AND COALESCE(orders_active, true) = true
+       ORDER BY name ASC`,
+      [FLOW_OVRLOAD_BRANCH_ID]
     );
     res.json(result.rows);
   } catch (error) {
@@ -808,17 +847,20 @@ app.options('/api/branch-status', (req, res) => {
   res.status(204).end();
 });
 
-// GET /api/branch-status — fetch active operational status & schedule for customer app
+// GET /api/branch-status — fetch active operational status & schedule for customer app from FLOW DB
 // Respects same-day POS manual override (open or closed), automatically reverting to saved schedule after the day ends.
 app.get('/api/branch-status', async (req, res) => {
   setBranchStatusCors(res);
   try {
-    const result = await pool.query(
-      `SELECT id, name, phone, is_active, orders_active, opening_time, closing_time,
+    const result = await flowPool.query(
+      `SELECT id, name, phone, is_active, orders_active,
+              LEFT(COALESCE(opening_time::text, '12:00'), 5) as opening_time,
+              LEFT(COALESCE(closing_time::text, '23:00'), 5) as closing_time,
               COALESCE(operational_status, 'open') as operational_status,
               closure_reason, weekday_schedule
-       FROM branches
-       WHERE id = 1 LIMIT 1`
+       FROM public.branches
+       WHERE id = $1 LIMIT 1`,
+      [FLOW_OVRLOAD_BRANCH_ID]
     );
     if (result.rows.length === 0) {
       return res.json({ isOpen: true, operational_status: 'open', manual_override: null });
@@ -826,17 +868,17 @@ app.get('/api/branch-status', async (req, res) => {
     const branch = result.rows[0];
     const todayBeirut = getBeirutDateStr();
 
-    // Check same-day POS manual override in app_settings
+    // Check same-day POS manual override in FLOW app_settings
     let override = null;
     try {
-      const ovRes = await pool.query(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'pos_store_status_override' LIMIT 1"
+      const ovRes = await flowPool.query(
+        "SELECT setting_value FROM public.app_settings WHERE setting_key IN ('ovrload_pos_store_status_override', 'pos_store_status_override') ORDER BY CASE WHEN setting_key = 'ovrload_pos_store_status_override' THEN 0 ELSE 1 END LIMIT 1"
       );
       if (ovRes.rows.length > 0 && ovRes.rows[0].setting_value) {
         override = JSON.parse(ovRes.rows[0].setting_value);
       }
     } catch (ovErr) {
-      console.warn('[branch-status] Could not parse pos_store_status_override:', ovErr.message);
+      console.warn('[branch-status] Could not parse ovrload_pos_store_status_override:', ovErr.message);
     }
 
     if (override && override.date) {
@@ -846,14 +888,16 @@ app.get('/api/branch-status', async (req, res) => {
       if (isExpiredDay || isExpiredHour) {
         // Day finished (or 1-hour pause elapsed) -> revert automatically to initial saved schedule settings
         try {
-          await pool.query("DELETE FROM app_settings WHERE setting_key = 'pos_store_status_override'");
-          await pool.query(
-            `UPDATE branches
+          await flowPool.query("DELETE FROM public.app_settings WHERE setting_key = 'ovrload_pos_store_status_override'");
+          await flowPool.query(
+            `UPDATE public.branches
              SET operational_status = 'open',
                  closure_reason = NULL,
                  orders_active = true,
-                 is_active = true
-             WHERE id = 1`
+                 is_active = true,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [FLOW_OVRLOAD_BRANCH_ID]
           );
           branch.operational_status = 'open';
           branch.closure_reason = null;
@@ -888,7 +932,7 @@ app.get('/api/branch-status', async (req, res) => {
   }
 });
 
-// PUT /api/branch-status — Set same-day POS manual override (open / closed / closed_hour / closed_today)
+// PUT /api/branch-status — Set same-day POS manual override in FLOW DB (open / closed / closed_hour / closed_today)
 app.put('/api/branch-status', async (req, res) => {
   setBranchStatusCors(res);
   try {
@@ -907,33 +951,36 @@ app.put('/api/branch-status', async (req, res) => {
       updatedAt: new Date().toISOString()
     });
 
-    // Save same-day override in app_settings
-    const updSetting = await pool.query(
-      "UPDATE app_settings SET setting_value = $1 WHERE setting_key = 'pos_store_status_override'",
+    // Save same-day override in FLOW app_settings
+    const updSetting = await flowPool.query(
+      "UPDATE public.app_settings SET setting_value = $1, updated_at = NOW() WHERE setting_key = 'ovrload_pos_store_status_override'",
       [overridePayload]
     );
     if (updSetting.rowCount === 0) {
-      await pool.query(
-        "INSERT INTO app_settings (setting_key, setting_value) VALUES ('pos_store_status_override', $1)",
-        [overridePayload]
+      await flowPool.query(
+        "INSERT INTO public.app_settings (setting_key, setting_value, restaurant_id, created_at, updated_at) VALUES ('ovrload_pos_store_status_override', $1, $2, NOW(), NOW())",
+        [overridePayload, FLOW_RESTAURANT_ID]
       );
     }
 
-    // Also update branches row so legacy consumers stay in sync
-    const updBranch = await pool.query(
-      `UPDATE branches
+    // Update Cloud Kitchen row in FLOW branches
+    const updBranch = await flowPool.query(
+      `UPDATE public.branches
        SET operational_status = $1,
            closure_reason = $2,
            orders_active = $3,
-           is_active = $4
-       WHERE id = 1
-       RETURNING id, name, phone, is_active, orders_active, opening_time, closing_time,
+           is_active = $4,
+           updated_at = NOW()
+       WHERE id = $5
+       RETURNING id, name, phone, is_active, orders_active,
+                 LEFT(COALESCE(opening_time::text, '12:00'), 5) as opening_time,
+                 LEFT(COALESCE(closing_time::text, '23:00'), 5) as closing_time,
                  operational_status, closure_reason, weekday_schedule`,
-      [status, finalReason, status === 'open', status !== 'closed']
+      [status, finalReason, status === 'open', status !== 'closed', FLOW_OVRLOAD_BRANCH_ID]
     );
 
     const branch = updBranch.rows[0] || {
-      id: 1,
+      id: FLOW_OVRLOAD_BRANCH_ID,
       name: body.name || 'Cloud Kitchen',
       operational_status: status,
       closure_reason: finalReason,
@@ -1160,14 +1207,20 @@ app.post('/api/pos/notify-customer', async (req, res) => {
   }
 });
 
-// GET /api/order-settings
+// GET /api/order-settings — reads OVRLOAD delivery cost & WhatsApp discount from FLOW DB
 app.get('/api/order-settings', async (req, res) => {
   try {
-    const deliveryResult = await pool.query(
-      "SELECT setting_value FROM app_settings WHERE setting_key = 'delivery_cost' LIMIT 1"
+    const deliveryResult = await flowPool.query(
+      `SELECT setting_value FROM public.app_settings
+       WHERE setting_key IN ('ovrload_delivery_cost', 'delivery_cost')
+       ORDER BY CASE WHEN setting_key = 'ovrload_delivery_cost' THEN 0 ELSE 1 END
+       LIMIT 1`
     );
-    const discountResult = await pool.query(
-      "SELECT setting_value FROM app_settings WHERE setting_key = 'whatsapp_discount_percentage' LIMIT 1"
+    const discountResult = await flowPool.query(
+      `SELECT setting_value FROM public.app_settings
+       WHERE setting_key IN ('ovrload_whatsapp_discount_percentage', 'whatsapp_discount_percentage')
+       ORDER BY CASE WHEN setting_key = 'ovrload_whatsapp_discount_percentage' THEN 0 ELSE 1 END
+       LIMIT 1`
     );
 
     const deliveryCost = deliveryResult.rows.length > 0 ? parseFloat(deliveryResult.rows[0].setting_value) : 3.0;
@@ -1228,36 +1281,43 @@ app.post('/api/calculate-delivery', async (req, res) => {
       return res.status(400).json({ error: 'Latitude and longitude are required' });
     }
 
-    // Get branch 1 location
-    const branchRes = await pool.query(
-      'SELECT location FROM branches WHERE id = 1 LIMIT 1'
+    // Get Cloud Kitchen branch coordinates from FLOW DB
+    const branchRes = await flowPool.query(
+      'SELECT location, latitude, longitude FROM public.branches WHERE id = $1 LIMIT 1',
+      [FLOW_OVRLOAD_BRANCH_ID]
     );
 
     let branchLat = 33.876514; // Default Badaro coordinates (OVR LOAD Cloud Kitchen)
     let branchLng = 35.517225;
 
-    if (branchRes.rows.length > 0 && branchRes.rows[0].location) {
-      const coords = branchRes.rows[0].location.match(/(-?\d+\.?\d*),\s*(-?\d+\.?\d*)/);
-      if (coords) {
-        branchLat = parseFloat(coords[1]);
-        branchLng = parseFloat(coords[2]);
+    if (branchRes.rows.length > 0) {
+      const bRow = branchRes.rows[0];
+      if (bRow.latitude && bRow.longitude) {
+        branchLat = parseFloat(bRow.latitude);
+        branchLng = parseFloat(bRow.longitude);
+      } else if (bRow.location) {
+        const coords = bRow.location.match(/(-?\d+\.?\d*),\s*(-?\d+\.?\d*)/);
+        if (coords) {
+          branchLat = parseFloat(coords[1]);
+          branchLng = parseFloat(coords[2]);
+        }
       }
     }
 
     // Calculate real road distance (OSRM) — falls back to Haversine
     const distanceKm = await getRoadDistanceKm(lat, lng, branchLat, branchLng);
 
-    // Find active pricing rule — most specific match (highest min wins)
-    const ruleRes = await pool.query(
-      `SELECT id, delivery_cost, min_distance_km, max_distance_km 
-       FROM delivery_pricing_rules 
-       WHERE is_active = true 
-         AND (branch_id = 1 OR branch_id IS NULL)
-         AND min_distance_km::float <= $1 
+    // Find active pricing rule from FLOW DB — most specific match (highest min wins)
+    const ruleRes = await flowPool.query(
+      `SELECT id, delivery_cost, min_distance_km, max_distance_km
+       FROM public.delivery_pricing_rules
+       WHERE is_active = true
+         AND (restaurant_id = $2 OR restaurant_id IS NULL)
+         AND min_distance_km::float <= $1
          AND max_distance_km::float > $1
        ORDER BY min_distance_km::float DESC
        LIMIT 1`,
-      [distanceKm]
+      [distanceKm, FLOW_RESTAURANT_ID]
     );
 
     if (ruleRes.rows.length > 0) {
@@ -1270,11 +1330,12 @@ app.post('/api/calculate-delivery', async (req, res) => {
     }
 
     // Check if out of delivery zone (distance is greater than max active rule distance)
-    const maxRes = await pool.query(
-      `SELECT MAX(max_distance_km) as max_distance 
-       FROM delivery_pricing_rules 
-       WHERE is_active = true 
-         AND (branch_id = 1 OR branch_id IS NULL)`
+    const maxRes = await flowPool.query(
+      `SELECT MAX(max_distance_km::float) as max_distance
+       FROM public.delivery_pricing_rules
+       WHERE is_active = true
+         AND (restaurant_id = $1 OR restaurant_id IS NULL)`,
+      [FLOW_RESTAURANT_ID]
     );
 
     const maxDistance = maxRes.rows[0].max_distance ? parseFloat(maxRes.rows[0].max_distance) : 0;
@@ -1301,29 +1362,31 @@ app.post('/api/calculate-delivery', async (req, res) => {
   }
 });
 
-// GET /api/orders/pending-delivery — delivery orders not yet picked up (for Driver Dispatch tab)
+// GET /api/orders/pending-delivery — delivery orders not yet picked up (from FLOW DB pos_orders)
 // No auth required — driver app runs on Android with no admin session
 app.get('/api/orders/pending-delivery', async (req, res) => {
-  const client = await pool.connect();
+  const client = await flowPool.connect();
   try {
     const result = await client.query(`
       SELECT
-        o.id, o.status, o.order_type, o.delivery_address, o.total_amount,
-        o.created_at, o.customer_name, o.customer_phone, o.driver_phone,
+        o.id, o.status, o.order_type, o.delivery_address, o.total_amount::float as total_amount,
+        o.created_at, o.customer_name, o.customer_phone, NULL::text as driver_phone,
         o.order_source, o.payment_method,
         COALESCE(
           json_agg(json_build_object(
             'quantity', oi.quantity,
             'product_name', COALESCE(oi.product_name, p.name, 'Item'),
-            'total_price', oi.total_price
+            'total_price', oi.total_price::float
           ) ORDER BY oi.id) FILTER (WHERE oi.id IS NOT NULL),
           '[]'::json
         ) AS items
-      FROM orders o
-      LEFT JOIN order_items oi ON oi.order_id = o.id
-      LEFT JOIN products p    ON oi.product_id::text = p.id::text
-      WHERE (o.order_type ILIKE 'delivery' OR (o.delivery_address IS NOT NULL AND o.delivery_address != ''))
+      FROM public.pos_orders o
+      LEFT JOIN public.pos_order_items oi ON oi.order_id = o.id
+      LEFT JOIN public.products p ON oi.product_id::text = p.id::text
+      WHERE o.concept_id = $1
+        AND (o.order_type ILIKE 'delivery' OR (o.delivery_address IS NOT NULL AND o.delivery_address != ''))
         AND o.status NOT IN ('cancelled', 'delivered', 'completed')
+        AND COALESCE(o.is_canceled, false) = false
         AND o.created_at >= NOW() - INTERVAL '24 hours'
         AND COALESCE(o.order_source, '') NOT ILIKE '%toter%'
         AND COALESCE(o.order_source, '') NOT ILIKE '%noknok%'
@@ -1332,7 +1395,7 @@ app.get('/api/orders/pending-delivery', async (req, res) => {
         AND COALESCE(o.customer_name, '') NOT ILIKE '%noknok%'
       GROUP BY o.id
       ORDER BY o.created_at DESC
-    `);
+    `, [FLOW_OVRLOAD_CONCEPT_ID]);
     res.json(result.rows);
   } catch (err) {
     console.error('Error fetching pending delivery orders:', err);
@@ -1342,28 +1405,30 @@ app.get('/api/orders/pending-delivery', async (req, res) => {
   }
 });
 
-// GET /api/orders/picked-up — delivery orders already picked up / delivered
+// GET /api/orders/picked-up — delivery orders already picked up / delivered (from FLOW DB pos_orders)
 app.get('/api/orders/picked-up', async (req, res) => {
-  const client = await pool.connect();
+  const client = await flowPool.connect();
   try {
     const result = await client.query(`
       SELECT
-        o.id, o.status, o.order_type, o.delivery_address, o.total_amount,
-        o.created_at, o.customer_name, o.customer_phone, o.driver_phone,
+        o.id, o.status, o.order_type, o.delivery_address, o.total_amount::float as total_amount,
+        o.created_at, o.customer_name, o.customer_phone, NULL::text as driver_phone,
         o.order_source, o.payment_method,
         COALESCE(
           json_agg(json_build_object(
             'quantity', oi.quantity,
             'product_name', COALESCE(oi.product_name, p.name, 'Item'),
-            'total_price', oi.total_price
+            'total_price', oi.total_price::float
           ) ORDER BY oi.id) FILTER (WHERE oi.id IS NOT NULL),
           '[]'::json
         ) AS items
-      FROM orders o
-      LEFT JOIN order_items oi ON oi.order_id = o.id
-      LEFT JOIN products p    ON oi.product_id::text = p.id::text
-      WHERE (o.order_type ILIKE 'delivery' OR (o.delivery_address IS NOT NULL AND o.delivery_address != ''))
+      FROM public.pos_orders o
+      LEFT JOIN public.pos_order_items oi ON oi.order_id = o.id
+      LEFT JOIN public.products p ON oi.product_id::text = p.id::text
+      WHERE o.concept_id = $1
+        AND (o.order_type ILIKE 'delivery' OR (o.delivery_address IS NOT NULL AND o.delivery_address != ''))
         AND o.status IN ('delivered', 'completed')
+        AND COALESCE(o.is_canceled, false) = false
         AND o.created_at >= NOW() - INTERVAL '7 days'
         AND COALESCE(o.order_source, '') NOT ILIKE '%toter%'
         AND COALESCE(o.order_source, '') NOT ILIKE '%noknok%'
@@ -1373,7 +1438,7 @@ app.get('/api/orders/picked-up', async (req, res) => {
       GROUP BY o.id
       ORDER BY o.created_at DESC
       LIMIT 100
-    `);
+    `, [FLOW_OVRLOAD_CONCEPT_ID]);
     res.json(result.rows);
   } catch (err) {
     console.error('Error fetching picked up delivery orders:', err);
@@ -1383,12 +1448,12 @@ app.get('/api/orders/picked-up', async (req, res) => {
   }
 });
 
-// GET /api/orders/:id — single order detail (used by QR modal)
+// GET /api/orders/:id — single order detail from FLOW DB pos_orders (used by QR modal)
 app.get('/api/orders/:id', requireAuth, async (req, res) => {
-  const client = await pool.connect();
+  const client = await flowPool.connect();
   try {
     const result = await client.query(
-      `SELECT * FROM orders WHERE id = $1 LIMIT 1`,
+      `SELECT * FROM public.pos_orders WHERE id = $1 LIMIT 1`,
       [Number(req.params.id)]
     );
     if (!result.rows.length) return res.status(404).json({ error: 'Order not found' });
@@ -1465,11 +1530,11 @@ async function handleOrderStatusUpdate(req, res) {
   if (!status || !allowed.includes(status)) {
     return res.status(400).json({ error: `Invalid status. Must be one of: ${allowed.join(', ')}` });
   }
-  const client = await pool.connect();
+  const client = await flowPool.connect();
   try {
     if (status === 'preparing') {
       const checkRes = await client.query(
-        "SELECT ((created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Beirut')::date = (NOW() AT TIME ZONE 'Asia/Beirut')::date) as is_today FROM orders WHERE id = $1",
+        "SELECT ((created_at AT TIME ZONE 'Asia/Beirut')::date = (NOW() AT TIME ZONE 'Asia/Beirut')::date) as is_today FROM public.pos_orders WHERE id = $1",
         [Number(req.params.id)]
       );
       if (checkRes.rows.length && !checkRes.rows[0].is_today) {
@@ -1479,30 +1544,29 @@ async function handleOrderStatusUpdate(req, res) {
 
     // Fetch previous status to prevent duplicate notifications
     const prevRes = await client.query(
-      "SELECT status, customer_phone FROM orders WHERE id = $1",
+      "SELECT status, customer_phone FROM public.pos_orders WHERE id = $1",
       [Number(req.params.id)]
     );
     if (!prevRes.rows.length) return res.status(404).json({ error: 'Order not found' });
     const prevStatus = prevRes.rows[0].status;
 
     const rawPhone = driverPhone || phone;
-    let result;
-    if (rawPhone) {
-      const target = normalizePhone(rawPhone);
-
-      result = await client.query(
-        `UPDATE orders SET status = $1, driver_phone = $2 WHERE id = $3 RETURNING id, status, driver_phone, customer_phone, created_at, total_amount`,
-        [status, target, Number(req.params.id)]
-      );
-    } else {
-      result = await client.query(
-        `UPDATE orders SET status = $1 WHERE id = $2 RETURNING id, status, driver_phone, customer_phone, created_at, total_amount`,
-        [status, Number(req.params.id)]
-      );
-    }
+    const isCompleted = status === 'completed' || status === 'delivered';
+    const result = await client.query(
+      `UPDATE public.pos_orders
+       SET status = $1,
+           completed_at = CASE WHEN $2 THEN COALESCE(completed_at, NOW()) ELSE completed_at END,
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING id, status, customer_phone, created_at, total_amount::float as total_amount`,
+      [status, isCompleted, Number(req.params.id)]
+    );
     if (!result.rows.length) return res.status(404).json({ error: 'Order not found' });
 
-    const updatedOrder = result.rows[0];
+    const updatedOrder = {
+      ...result.rows[0],
+      driver_phone: rawPhone ? normalizePhone(rawPhone) : null
+    };
     const targetCustomerPhone = updatedOrder.customer_phone || customerPhone;
 
     // Send "We are preparing your items now!" when accepted/confirmed/preparing from POS or Admin (only once on transition)
@@ -2077,9 +2141,9 @@ app.post('/api/driver/scan', async (req, res) => {
 
 
 
-  const client = await pool.connect();
+  const client = await flowPool.connect();
   try {
-    const orderRes = await client.query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [Number(orderId)]);
+    const orderRes = await client.query('SELECT * FROM public.pos_orders WHERE id = $1 LIMIT 1', [Number(orderId)]);
     if (orderRes.rows.length === 0) return res.status(404).json({ error: 'Order not found.' });
     const order = orderRes.rows[0];
 
@@ -2101,15 +2165,15 @@ app.post('/api/driver/scan', async (req, res) => {
       });
     }
 
-    // 3. Idempotency Check: If order is already completed / delivered with driver assigned
+    // 3. Idempotency Check: If order is already completed / delivered
     const target = normalizePhone(phoneNum);
-    const isAlreadyDispatched = (order.status === 'completed' || order.status === 'delivered') && order.driver_phone;
+    const isAlreadyDispatched = (order.status === 'completed' || order.status === 'delivered') && Boolean(order.completed_at);
     if (isAlreadyDispatched) {
-      console.log(`[driver_scan] Order #${orderId} already dispatched to driver ${order.driver_phone}. Suppressing duplicate notifications.`);
+      console.log(`[driver_scan] Order #${orderId} already dispatched. Suppressing duplicate notifications.`);
       return res.json({
         success: true,
         alreadyDispatched: true,
-        message: `Order #${orderId} was already dispatched to driver ${order.driver_phone}.`,
+        message: `Order #${orderId} was already dispatched.`,
         orderId: order.id,
         orderDetails: {
           id: order.id,
@@ -2122,22 +2186,8 @@ app.post('/api/driver/scan', async (req, res) => {
       });
     }
 
-    // 4. Debounce Check: If WhatsApp was sent in the last 15 minutes for this order
-    if (order.last_whatsapp_sent_at) {
-      const minutesSinceLast = (Date.now() - new Date(order.last_whatsapp_sent_at).getTime()) / (1000 * 60);
-      if (minutesSinceLast < 15) {
-        console.log(`[driver_scan] Order #${orderId} scan debounced (${minutesSinceLast.toFixed(1)} mins ago).`);
-        return res.json({
-          success: true,
-          alreadyDispatched: true,
-          message: `Order #${orderId} was recently dispatched (${minutesSinceLast.toFixed(0)}m ago). Duplicate prevented.`,
-          orderId: order.id
-        });
-      }
-    }
-
     const itemsRes = await client.query(
-      'SELECT i.*, COALESCE(i.product_name, p.name, \'Item\') as product_name FROM order_items i LEFT JOIN products p ON i.product_id::text = p.id::text WHERE i.order_id = $1',
+      'SELECT i.*, COALESCE(i.product_name, p.name, \'Item\') as product_name FROM public.pos_order_items i LEFT JOIN public.products p ON i.product_id::text = p.id::text WHERE i.order_id = $1',
       [Number(orderId)]
     );
     const items = itemsRes.rows;
@@ -2154,7 +2204,7 @@ app.post('/api/driver/scan', async (req, res) => {
       .map(i => i.quantity + 'x ' + (i.product_name || 'Item'))
       .join(', ');
 
-    const deliveryFee = Number(order.delivery_fee || order.delivery_cost_at_order || 0);
+    const deliveryFee = Number(order.delivery_fee || 0);
 
     const driverText = '🛵 OVRLOAD DELIVERY'
       + ' | Order #' + order.id
@@ -2166,14 +2216,14 @@ app.post('/api/driver/scan', async (req, res) => {
       + (deliveryFee > 0 ? ' | Delivery: $' + deliveryFee.toFixed(2) : '')
       + ' | Collect: $' + Number(order.total_amount || 0).toFixed(2);
 
-    // Save driver phone, mark order as completed, and record last_whatsapp_sent_at
+    // Mark order as completed in FLOW DB pos_orders
     await client.query(
-      "UPDATE orders SET status = 'completed', driver_phone = $1, last_whatsapp_sent_at = NOW(), whatsapp_notification_count = COALESCE(whatsapp_notification_count, 0) + 1 WHERE id = $2",
-      [target, Number(orderId)]
+      "UPDATE public.pos_orders SET status = 'completed', completed_at = COALESCE(completed_at, NOW()), updated_at = NOW() WHERE id = $1",
+      [Number(orderId)]
     );
 
-    // Send "out_for_delivery" WhatsApp notification to customer (only if not already sent)
-    if (order.customer_phone && !order.last_whatsapp_sent_at) {
+    // Send "out_for_delivery" WhatsApp notification to customer
+    if (order.customer_phone) {
       try {
         await sendCustomerOutForDeliveryNotification(order.id, order.customer_phone);
       } catch (err) {
