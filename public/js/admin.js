@@ -1,9 +1,14 @@
 document.addEventListener('DOMContentLoaded', () => {
   let products = [];
   let editingProductId = null;
+  let selectedInventoryCategory = 'All';
+  let draggedProductId = null;
+  let draggedProductCategory = null;
 
   // Dashboard DOM Elements
   const inventoryTbody = document.getElementById('inventory-tbody');
+  const inventoryCategoryBar = document.getElementById('inventory-category-bar');
+  const sortSaveStatus = document.getElementById('sort-save-status');
   const logoutBtn = document.getElementById('logout-btn');
   const openAddBtn = document.getElementById('open-add-btn');
 
@@ -38,67 +43,280 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Fetch and Load Inventory
   async function loadInventory() {
-    inventoryTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--text-secondary);">Loading inventory...</td></tr>`;
+    inventoryTbody.innerHTML = `<tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-secondary);">Loading inventory...</td></tr>`;
     try {
-      const res = await fetch('api/products');
+      const res = await fetch('api/products', { cache: 'no-store' });
       if (res.ok) {
         products = await res.json();
+        renderInventoryCategoryBar();
         renderInventory();
         populateCategoryDatalist();
       } else {
-        inventoryTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--text-secondary);">Failed to fetch inventory.</td></tr>`;
+        inventoryTbody.innerHTML = `<tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-secondary);">Failed to fetch inventory.</td></tr>`;
       }
     } catch (err) {
       console.error('Error fetching inventory:', err);
-      inventoryTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--text-secondary);">Connection error.</td></tr>`;
+      inventoryTbody.innerHTML = `<tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-secondary);">Connection error.</td></tr>`;
     }
+  }
+
+  function setSortStatus(text, stateClass = '') {
+    if (!sortSaveStatus) return;
+    sortSaveStatus.textContent = text;
+    sortSaveStatus.className = 'sort-save-status' + (stateClass ? ` ${stateClass}` : '');
+  }
+
+  function renderInventoryCategoryBar() {
+    if (!inventoryCategoryBar) return;
+    const uniqueCats = [...new Set(products.map(p => p.category).filter(Boolean))];
+    if (selectedInventoryCategory !== 'All' && !uniqueCats.includes(selectedInventoryCategory)) {
+      selectedInventoryCategory = 'All';
+    }
+    const pills = ['All', ...uniqueCats];
+    inventoryCategoryBar.innerHTML = pills.map(cat => `
+      <button type="button" class="inv-cat-pill ${cat === selectedInventoryCategory ? 'active' : ''}" data-cat="${escapeHtml(cat)}">
+        ${cat === 'All' ? 'All Categories' : escapeHtml(cat)}
+      </button>
+    `).join('');
+
+    inventoryCategoryBar.querySelectorAll('.inv-cat-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectedInventoryCategory = btn.getAttribute('data-cat');
+        renderInventoryCategoryBar();
+        renderInventory();
+      });
+    });
+  }
+
+  async function persistCategoryOrder(categoryName) {
+    const catProducts = products.filter(p => p.category === categoryName);
+    const items = catProducts.map((p, idx) => {
+      p.sort_order = idx + 1;
+      return { id: p.id, sort_order: idx + 1 };
+    });
+
+    setSortStatus('Saving order...', 'saving');
+    try {
+      const res = await fetch('api/products/reorder', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items })
+      });
+      if (res.ok) {
+        setSortStatus('✓ Order saved to live menu', 'saved');
+        setTimeout(() => {
+          if (sortSaveStatus && sortSaveStatus.classList.contains('saved')) {
+            setSortStatus('Drag ⋮⋮ or use ↑ ↓ to reorder products');
+          }
+        }, 2500);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setSortStatus(data.error || 'Failed to save order', 'error');
+      }
+    } catch (err) {
+      console.error('Error saving product order:', err);
+      setSortStatus('Connection error saving order', 'error');
+    }
+  }
+
+  function moveProductWithinCategory(productId, direction) {
+    const prod = products.find(p => String(p.id) === String(productId));
+    if (!prod) return;
+    const cat = prod.category;
+    const catIndices = [];
+    products.forEach((p, idx) => {
+      if (p.category === cat) catIndices.push(idx);
+    });
+    const posInCat = catIndices.findIndex(idx => String(products[idx].id) === String(productId));
+    const targetPos = posInCat + direction;
+    if (posInCat < 0 || targetPos < 0 || targetPos >= catIndices.length) return;
+
+    const fromIdx = catIndices[posInCat];
+    const toIdx = catIndices[targetPos];
+    const temp = products[fromIdx];
+    products[fromIdx] = products[toIdx];
+    products[toIdx] = temp;
+
+    renderInventory();
+    persistCategoryOrder(cat);
+  }
+
+  function reorderProductByDrag(dragId, targetId, insertAfter) {
+    if (String(dragId) === String(targetId)) return;
+    const dragProd = products.find(p => String(p.id) === String(dragId));
+    const targetProd = products.find(p => String(p.id) === String(targetId));
+    if (!dragProd || !targetProd || dragProd.category !== targetProd.category) return;
+
+    const cat = dragProd.category;
+    const catList = products.filter(p => p.category === cat && String(p.id) !== String(dragId));
+    const targetPos = catList.findIndex(p => String(p.id) === String(targetId));
+    if (targetPos < 0) return;
+
+    catList.splice(insertAfter ? targetPos + 1 : targetPos, 0, dragProd);
+
+    // Write reordered category items back into their slots in products[]
+    let k = 0;
+    for (let i = 0; i < products.length; i++) {
+      if (products[i].category === cat) {
+        products[i] = catList[k++];
+      }
+    }
+
+    renderInventory();
+    persistCategoryOrder(cat);
   }
 
   // Render Inventory Table rows
   function renderInventory() {
-    if (products.length > 0) {
-      inventoryTbody.innerHTML = products.map(product => `
-        <tr class="admin-tr">
-          <td class="admin-td">
-            ${product.image_url ? `<img src="${escapeHtml(product.image_url)}" class="table-thumb" alt="${escapeHtml(product.name)}">` : `<span style="color: var(--text-tertiary); font-size: 0.75rem; font-style: italic;">No Image</span>`}
-          </td>
-          <td class="admin-td" style="font-weight: 700;">${escapeHtml(product.name)}</td>
-          <td class="admin-td">
-            <span class="td-category" style="display: inline-block; padding: 0.2rem 0.5rem; border-radius: 4px; background: rgba(255,255,255,0.05); font-size: 0.75rem; font-weight: 600;">
-              ${escapeHtml(product.category)}
-            </span>
-          </td>
-          <td class="admin-td" style="color: var(--text-secondary); max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-            ${product.description ? escapeHtml(product.description) : '<span style="color: var(--text-tertiary); font-style: italic;">No description</span>'}
-          </td>
-          <td class="admin-td" style="font-weight: 700; color: var(--primary);">$${product.unit_price_usd.toFixed(2)}</td>
-          <td class="admin-td" style="font-weight: 500;">${product.sort_order || 0}</td>
-          <td class="admin-td" style="text-align: right;">
-            <div class="admin-actions" style="justify-content: flex-end;">
-              <button class="action-btn action-btn-edit" data-id="${product.id}" title="Edit">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-                  <path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
-                </svg>
-              </button>
-              <button class="action-btn action-btn-delete" data-id="${product.id}" data-name="${escapeHtml(product.name)}" title="Delete">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="3 6 5 6 21 6"></polyline>
-                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                  <line x1="10" y1="11" x2="10" y2="17"></line>
-                  <line x1="14" y1="11" x2="14" y2="17"></line>
-                </svg>
-              </button>
-            </div>
-          </td>
-        </tr>
-      `).join('');
+    const visibleProducts = selectedInventoryCategory === 'All'
+      ? products
+      : products.filter(p => p.category === selectedInventoryCategory);
 
-      // Attach click handlers
+    if (visibleProducts.length > 0) {
+      // Group counts per category so we know first/last index for ↑/↓ buttons
+      const catGroups = {};
+      visibleProducts.forEach(p => {
+        if (!catGroups[p.category]) catGroups[p.category] = [];
+        catGroups[p.category].push(p);
+      });
+
+      const rowsHtml = [];
+      Object.entries(catGroups).forEach(([catName, catItems]) => {
+        if (selectedInventoryCategory === 'All') {
+          rowsHtml.push(`
+            <tr class="admin-cat-group-row">
+              <td colspan="8">${escapeHtml(catName)} (${catItems.length})</td>
+            </tr>
+          `);
+        }
+
+        catItems.forEach((product, idxInCat) => {
+          const isFirst = idxInCat === 0;
+          const isLast = idxInCat === catItems.length - 1;
+          rowsHtml.push(`
+            <tr class="admin-tr" draggable="true" data-id="${product.id}" data-category="${escapeHtml(product.category)}">
+              <td class="admin-td">
+                <div class="sort-controls-cell">
+                  <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
+                  <div class="sort-arrows">
+                    <button type="button" class="sort-arrow-btn sort-up-btn" data-id="${product.id}" title="Move Up" ${isFirst ? 'disabled' : ''}>▲</button>
+                    <button type="button" class="sort-arrow-btn sort-down-btn" data-id="${product.id}" title="Move Down" ${isLast ? 'disabled' : ''}>▼</button>
+                  </div>
+                </div>
+              </td>
+              <td class="admin-td">
+                ${product.image_url ? `<img src="${escapeHtml(product.image_url)}" class="table-thumb" alt="${escapeHtml(product.name)}">` : `<span style="color: var(--text-tertiary); font-size: 0.75rem; font-style: italic;">No Image</span>`}
+              </td>
+              <td class="admin-td" style="font-weight: 700;">${escapeHtml(product.name)}</td>
+              <td class="admin-td">
+                <span class="td-category" style="display: inline-block; padding: 0.2rem 0.5rem; border-radius: 4px; background: rgba(255,255,255,0.05); font-size: 0.75rem; font-weight: 600;">
+                  ${escapeHtml(product.category)}
+                </span>
+              </td>
+              <td class="admin-td" style="color: var(--text-secondary); max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                ${product.description ? escapeHtml(product.description) : '<span style="color: var(--text-tertiary); font-style: italic;">No description</span>'}
+              </td>
+              <td class="admin-td" style="font-weight: 700; color: var(--primary);">$${product.unit_price_usd.toFixed(2)}</td>
+              <td class="admin-td" style="font-weight: 600; color: var(--text-secondary);">${product.sort_order || 0}</td>
+              <td class="admin-td" style="text-align: right;">
+                <div class="admin-actions" style="justify-content: flex-end;">
+                  <button class="action-btn action-btn-edit" data-id="${product.id}" title="Edit">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+                      <path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+                    </svg>
+                  </button>
+                  <button class="action-btn action-btn-delete" data-id="${product.id}" data-name="${escapeHtml(product.name)}" title="Delete">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="3 6 5 6 21 6"></polyline>
+                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                      <line x1="10" y1="11" x2="10" y2="17"></line>
+                      <line x1="14" y1="11" x2="14" y2="17"></line>
+                    </svg>
+                  </button>
+                </div>
+              </td>
+            </tr>
+          `);
+        });
+      });
+
+      inventoryTbody.innerHTML = rowsHtml.join('');
+
+      // Attach drag-and-drop handlers
+      const clearDragClasses = () => {
+        inventoryTbody.querySelectorAll('.admin-tr').forEach(r => {
+          r.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom');
+        });
+      };
+
+      inventoryTbody.querySelectorAll('.admin-tr[draggable="true"]').forEach(row => {
+        row.addEventListener('dragstart', (e) => {
+          draggedProductId = row.getAttribute('data-id');
+          draggedProductCategory = row.getAttribute('data-category');
+          row.classList.add('dragging');
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', draggedProductId);
+        });
+
+        row.addEventListener('dragend', () => {
+          draggedProductId = null;
+          draggedProductCategory = null;
+          clearDragClasses();
+        });
+
+        row.addEventListener('dragover', (e) => {
+          if (!draggedProductId) return;
+          const targetCat = row.getAttribute('data-category');
+          const targetId = row.getAttribute('data-id');
+          if (targetCat !== draggedProductCategory || targetId === draggedProductId) return;
+
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          const rect = row.getBoundingClientRect();
+          const isBottomHalf = (e.clientY - rect.top) > (rect.height / 2);
+          row.classList.toggle('drag-over-bottom', isBottomHalf);
+          row.classList.toggle('drag-over-top', !isBottomHalf);
+        });
+
+        row.addEventListener('dragleave', () => {
+          row.classList.remove('drag-over-top', 'drag-over-bottom');
+        });
+
+        row.addEventListener('drop', (e) => {
+          e.preventDefault();
+          const targetId = row.getAttribute('data-id');
+          const targetCat = row.getAttribute('data-category');
+          if (!draggedProductId || targetCat !== draggedProductCategory || targetId === draggedProductId) {
+            clearDragClasses();
+            return;
+          }
+          const rect = row.getBoundingClientRect();
+          const insertAfter = (e.clientY - rect.top) > (rect.height / 2);
+          const dragId = draggedProductId;
+          clearDragClasses();
+          reorderProductByDrag(dragId, targetId, insertAfter);
+        });
+      });
+
+      // Attach Up/Down button handlers
+      inventoryTbody.querySelectorAll('.sort-up-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          moveProductWithinCategory(btn.getAttribute('data-id'), -1);
+        });
+      });
+
+      inventoryTbody.querySelectorAll('.sort-down-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          moveProductWithinCategory(btn.getAttribute('data-id'), 1);
+        });
+      });
+
+      // Attach Edit/Delete click handlers (compare as strings so integer IDs match)
       inventoryTbody.querySelectorAll('.action-btn-edit').forEach(btn => {
         btn.addEventListener('click', () => {
           const id = btn.getAttribute('data-id');
-          const product = products.find(p => p.id === id);
+          const product = products.find(p => String(p.id) === String(id));
           if (product) openEditModal(product);
         });
       });
@@ -114,7 +332,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       inventoryTbody.innerHTML = `
         <tr>
-          <td colspan="7" style="padding: 4rem 2rem; text-align: center; color: var(--text-secondary);">
+          <td colspan="8" style="padding: 4rem 2rem; text-align: center; color: var(--text-secondary);">
             Inventory is empty. Start by adding a product!
           </td>
         </tr>

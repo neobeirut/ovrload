@@ -248,6 +248,7 @@ function requireAuth(req, res, next) {
 // GET /api/products — reads OVRLOAD menu directly from FLOW DB (product_concept_configurations + products + categories)
 app.get('/api/products', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const result = await flowPool.query(
       `SELECT
         p.id,
@@ -595,7 +596,41 @@ app.post('/api/products', requireAuth, async (req, res) => {
   }
 });
 
-// PUT /api/products/:id (Admin only)
+// PUT /api/products/reorder (Admin only) — bulk update display_order in FLOW DB
+app.put('/api/products/reorder', requireAuth, async (req, res) => {
+  const { items } = req.body;
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'items array is required' });
+  }
+
+  const client = await flowPool.connect();
+  try {
+    await client.query('BEGIN');
+    let updated = 0;
+    for (const item of items) {
+      if (item.id === undefined || item.id === null) continue;
+      const sortOrder = parseInt(item.sort_order, 10);
+      if (isNaN(sortOrder)) continue;
+      const r = await client.query(
+        `UPDATE public.product_concept_configurations
+         SET display_order = $1, updated_at = NOW()
+         WHERE product_id::text = $2::text AND concept_id = $3`,
+        [sortOrder, String(item.id), FLOW_OVRLOAD_CONCEPT_ID]
+      );
+      updated += r.rowCount || 0;
+    }
+    await client.query('COMMIT');
+    res.json({ success: true, updated });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Error reordering products:', error);
+    res.status(500).json({ error: 'Failed to reorder products: ' + error.message });
+  } finally {
+    client.release();
+  }
+});
+
+// PUT /api/products/:id (Admin only) — updates FLOW DB product_concept_configurations
 app.put('/api/products/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -613,17 +648,59 @@ app.put('/api/products/:id', requireAuth, async (req, res) => {
     const sortOrderVal = parseInt(sort_order, 10);
     const sortOrder = isNaN(sortOrderVal) ? 0 : sortOrderVal;
 
-    const checkProduct = await pool.query('SELECT id FROM ovrload_products WHERE id = $1', [id]);
+    const checkProduct = await flowPool.query(
+      `SELECT id FROM public.product_concept_configurations
+       WHERE product_id::text = $1::text AND concept_id = $2`,
+      [String(id), FLOW_OVRLOAD_CONCEPT_ID]
+    );
     if (checkProduct.rows.length === 0) {
       return res.status(404).json({ error: 'Product not found' });
     }
 
-    const result = await pool.query(
-      'UPDATE ovrload_products SET name = $1, description = $2, category = $3, unit_price_usd = $4, image_url = $5, sort_order = $6 WHERE id = $7 RETURNING id, name, description, category, unit_price_usd::float as unit_price_usd, image_url, sort_order, created_at',
-      [name.trim(), description?.trim() || '', category.trim(), price, image_url?.trim() || '', sortOrder, id]
+    // Resolve category id if category name matches an active category
+    let categoryId = null;
+    const catRes = await flowPool.query(
+      `SELECT id FROM public.categories
+       WHERE LOWER(name) = LOWER($1) AND is_active = true
+       ORDER BY CASE WHEN concept_id = $2 THEN 0 ELSE 1 END ASC
+       LIMIT 1`,
+      [category.trim(), FLOW_OVRLOAD_CONCEPT_ID]
+    );
+    if (catRes.rows.length > 0) {
+      categoryId = catRes.rows[0].id;
+    }
+
+    await flowPool.query(
+      `UPDATE public.product_concept_configurations
+       SET display_name = $1,
+           description = $2,
+           selling_price = $3,
+           main_image_url = $4,
+           display_order = $5,
+           menu_category_id = COALESCE($6, menu_category_id),
+           updated_at = NOW()
+       WHERE product_id::text = $7::text AND concept_id = $8`,
+      [
+        name.trim(),
+        description?.trim() || '',
+        price,
+        image_url?.trim() || '',
+        sortOrder,
+        categoryId,
+        String(id),
+        FLOW_OVRLOAD_CONCEPT_ID
+      ]
     );
 
-    res.json(result.rows[0]);
+    res.json({
+      id: isNaN(Number(id)) ? id : Number(id),
+      name: name.trim(),
+      description: description?.trim() || '',
+      category: category.trim(),
+      unit_price_usd: price,
+      image_url: image_url?.trim() || '',
+      sort_order: sortOrder
+    });
   } catch (error) {
     console.error('Error updating product:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -746,7 +823,7 @@ app.get('/api/categories', async (req, res) => {
   }
 });
 
-// POST /api/categories (Admin only)
+// POST /api/categories (Admin only) — updates display_order in FLOW DB public.categories
 app.post('/api/categories', requireAuth, async (req, res) => {
   try {
     const { name, sort_order } = req.body;
@@ -758,10 +835,27 @@ app.post('/api/categories', requireAuth, async (req, res) => {
     const sortOrderVal = parseInt(sort_order, 10);
     const sortOrder = isNaN(sortOrderVal) ? 0 : sortOrderVal;
 
-    const result = await pool.query(
-      'INSERT INTO ovrload_categories (name, sort_order) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET sort_order = EXCLUDED.sort_order RETURNING name, sort_order',
-      [name.trim(), sortOrder]
+    const result = await flowPool.query(
+      `UPDATE public.categories
+       SET display_order = $1
+       WHERE LOWER(name) = LOWER($2)
+         AND is_active = true
+         AND (
+           concept_id = $3
+           OR id::text IN (
+             SELECT COALESCE(NULLIF(pcc.menu_category_id::text, ''), p.category_id::text)
+             FROM public.product_concept_configurations pcc
+             JOIN public.products p ON p.id::text = pcc.product_id::text
+             WHERE pcc.concept_id = $3 AND pcc.is_active = true AND p.is_active = true
+           )
+         )
+       RETURNING name, display_order as sort_order`,
+      [sortOrder, name.trim(), FLOW_OVRLOAD_CONCEPT_ID]
     );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Category not found' });
+    }
 
     res.status(200).json(result.rows[0]);
   } catch (error) {
